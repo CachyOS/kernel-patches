@@ -746,8 +746,8 @@ index 9f74e8f1c..583aabe8f 100644
  	write_sequnlock(&sig->stats_lock);
 @@ -291,8 +291,8 @@ void release_task(struct task_struct *p)
  	write_unlock_irq(&tasklist_lock);
- 	/* @thread_pid can't go away until free_pids() below */
  	proc_flush_pid(thread_pid);
+ 	put_pid(thread_pid);
 -	add_device_randomness(&p->se.sum_exec_runtime,
 -			      sizeof(p->se.sum_exec_runtime));
 +	add_device_randomness((const void*) &tsk_seruntime(p),
@@ -863,10 +863,10 @@ index 8ae86371d..a972ef1e3 100644
  obj-y += build_utility.o
 diff --git a/kernel/sched/alt_core.c b/kernel/sched/alt_core.c
 new file mode 100644
-index 000000000..0058367b8
+index 000000000..7be562b48
 --- /dev/null
 +++ b/kernel/sched/alt_core.c
-@@ -0,0 +1,7250 @@
+@@ -0,0 +1,7270 @@
 +/*
 + *  kernel/sched/alt_core.c
 + *
@@ -4242,6 +4242,12 @@ index 000000000..0058367b8
 +	 */
 +	kmap_local_sched_in();
 +
++	/*
++	 * Any cached block-layer timestamp (plug->cur_ktime) is stale now,
++	 * invalidate it.
++	 */
++	blk_plug_invalidate_ts();
++
 +	fire_sched_in_preempt_notifiers(current);
 +	/*
 +	 * When switching through a kernel thread, the loop in
@@ -5419,12 +5425,10 @@ index 000000000..0058367b8
 +
 +static void sched_update_worker(struct task_struct *tsk)
 +{
-+	if (tsk->flags & (PF_WQ_WORKER | PF_IO_WORKER | PF_BLOCK_TS)) {
-+		if (tsk->flags & PF_BLOCK_TS)
-+			blk_plug_invalidate_ts(tsk);
++	if (tsk->flags & (PF_WQ_WORKER | PF_IO_WORKER)) {
 +		if (tsk->flags & PF_WQ_WORKER)
 +			wq_worker_running(tsk);
-+		else if (tsk->flags & PF_IO_WORKER)
++		else
 +			io_wq_worker_running(tsk);
 +	}
 +}
@@ -5711,6 +5715,17 @@ index 000000000..0058367b8
 +	sched_submit_work(current);
 +}
 +
++/*
++ * Used within the futex syscall context, skips sched_submit_work() because none
++ * its work will be done. Asserts ensure that it is indeed the case.
++ */
++void rt_mutex_futex_pre_schedule(void)
++{
++	lockdep_assert(!(current->flags & (PF_WQ_WORKER | PF_IO_WORKER)));
++	lockdep_assert(!current->plug);
++	lockdep_assert(!fetch_and_set(current->sched_rt_mutex, 1));
++}
++
 +void rt_mutex_schedule(void)
 +{
 +	lockdep_assert(current->sched_rt_mutex);
@@ -5720,6 +5735,11 @@ index 000000000..0058367b8
 +void rt_mutex_post_schedule(void)
 +{
 +	sched_update_worker(current);
++	lockdep_assert(fetch_and_set(current->sched_rt_mutex, 0));
++}
++
++void rt_mutex_futex_post_schedule(void)
++{
 +	lockdep_assert(fetch_and_set(current->sched_rt_mutex, 0));
 +}
 +
@@ -8044,7 +8064,7 @@ index 000000000..0058367b8
 +	task_work_add(curr, work, TWA_RESUME);
 +}
 +
-+void sched_mm_cid_exit_signals(struct task_struct *t)
++void sched_mm_cid_exit(struct task_struct *t)
 +{
 +	struct mm_struct *mm = t->mm;
 +	struct rq *rq;
@@ -8431,7 +8451,7 @@ new file mode 100644
 index 000000000..ea4f0e1e9
 --- /dev/null
 +++ b/kernel/sched/alt_sched.h
-@@ -0,0 +1,975 @@
+@@ -0,0 +1,980 @@
 +#ifndef _KERNEL_SCHED_ALT_SCHED_H
 +#define _KERNEL_SCHED_ALT_SCHED_H
 +
@@ -8690,6 +8710,11 @@ index 000000000..ea4f0e1e9
 +#define task_rq(p)		cpu_rq(task_cpu(p))
 +#define cpu_curr(cpu)		(cpu_rq(cpu)->curr)
 +#define raw_rq()		raw_cpu_ptr(&runqueues)
++
++static inline bool idle_rq(struct rq *rq)
++{
++	return rq->curr == rq->idle && !rq->ttwu_pending;
++}
 +
 +#ifdef CONFIG_SYSCTL
 +void register_sched_domain_sysctl(void);
@@ -10366,8 +10391,8 @@ index c39b089d4..9903f1d96 100644
  /*
   * idle-task scheduling class.
   */
-@@ -539,3 +540,4 @@ DEFINE_SCHED_CLASS(idle) = {
- 	.switched_to		= switched_to_idle,
+@@ -566,3 +567,4 @@ DEFINE_SCHED_CLASS(idle) = {
+ 	.switching_to		= switching_to_idle,
  	.update_curr		= update_curr_idle,
  };
 +#endif
@@ -10902,9 +10927,9 @@ index bf360a6fb..37f0a5a35 100644
 +	__task_modify_unlock(p, &rf);
 +	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
 +#else
- 	bool queued, running;
  	struct rq *rq;
  	int old_prio;
+ 
 @@ -112,6 +156,7 @@ void set_user_nice(struct task_struct *p, long nice)
  	 * lowered its priority, then reschedule its CPU:
  	 */
@@ -10933,16 +10958,6 @@ index bf360a6fb..37f0a5a35 100644
  }
  
  /**
-@@ -206,9 +263,6 @@ int idle_cpu(int cpu)
- 	if (rq->curr != rq->idle)
- 		return 0;
- 
--	if (rq->nr_running)
--		return 0;
--
- 	if (rq->ttwu_pending)
- 		return 0;
- 
 @@ -297,11 +351,16 @@ static void __setscheduler_params(struct task_struct *p,
  
  	p->policy = policy;
@@ -10984,9 +10999,9 @@ index bf360a6fb..37f0a5a35 100644
  
 +#ifndef CONFIG_SCHED_ALT
 +
- #ifdef CONFIG_UCLAMP_TASK
- 
- static int uclamp_validate(struct task_struct *p,
+ #ifdef CONFIG_RT_MUTEXES
+ static inline void __setscheduler_dl_pi(int newprio, int policy,
+ 			      struct task_struct *p,
 @@ -446,6 +510,7 @@ static inline int uclamp_validate(struct task_struct *p,
  static void __setscheduler_uclamp(struct task_struct *p,
  				  const struct sched_attr *attr) { }
@@ -11181,7 +11196,7 @@ index bf360a6fb..37f0a5a35 100644
 +	return retval;
 +#else /* !CONFIG_SCHED_ALT */
  	int oldpolicy = -1, policy = attr->sched_policy;
- 	int retval, oldprio, newprio, queued, running;
+ 	int retval, oldprio, newprio;
  	const struct sched_class *prev_class, *next_class;
 @@ -750,6 +970,7 @@ int __sched_setscheduler(struct task_struct *p,
  	if (cpuset_locked)
